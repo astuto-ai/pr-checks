@@ -1,0 +1,41 @@
+name: Malicious content scan
+description: Checks changed files for disguised payloads, editor autoruns and loader code. Runs no code from the repository.
+inputs:
+  base-sha:
+    description: The PR base commit.
+    required: true
+  head-sha:
+    description: The PR head commit.
+    required: true
+  changed-files:
+    description: '"compute" lists the changed files; "reuse" reads the changed_files.txt the caller wrote.'
+    default: compute
+  enforce:
+    description: '"false" reports findings and leaves the verdict to the caller. A missing report always fails.'
+    default: "true"
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        BASE_SHA: ${{ inputs.base-sha }}
+        HEAD_SHA: ${{ inputs.head-sha }}
+        MODE: ${{ inputs.changed-files }}
+        ENFORCE: ${{ inputs.enforce }}
+      run: |
+        set -euo pipefail
+        [ -n "$BASE_SHA" ] && [ -n "$HEAD_SHA" ] || { echo "::error::base-sha and head-sha are required"; exit 1; }
+        MB=$(git merge-base "$BASE_SHA" "$HEAD_SHA" 2>/dev/null || echo "$BASE_SHA")
+        if [ "$MODE" = reuse ]; then
+          [ -f changed_files.txt ] || { echo "::error::changed-files=reuse, but changed_files.txt does not exist"; exit 1; }
+        else
+          rm -f changed_files.txt
+          git -c core.quotePath=false diff --name-only --diff-filter=ACMR "$MB" "$HEAD_SHA" > changed_files.txt
+        fi
+        # A report the PR shipped must not pass for this run's.
+        rm -rf scan-results; mkdir scan-results
+        PR_BASE_SHA="$MB" PR_HEAD_SHA="$HEAD_SHA" python3 "$GITHUB_ACTION_PATH/scripts/malware_scan.py"
+        cp scan-results/malware-results/malware.json scan-results/malicious-content-summary.json
+        N=$(python3 -c 'import json; print(len(json.load(open("scan-results/malicious-content-summary.json"))["findings"]))')
+        echo "malicious-content: $N finding(s)"
+        [ "$N" = 0 ] || [ "$ENFORCE" = false ] || exit 1
