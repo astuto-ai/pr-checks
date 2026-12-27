@@ -18,6 +18,11 @@ permissions:
   pull-requests: read
   contents: read
 
+# A new push cancels the check still running for the same pull request.
+concurrency:
+  group: pr-checks-jira-${{ github.repository }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 jobs:
   jira-check:
     runs-on: ubuntu-latest

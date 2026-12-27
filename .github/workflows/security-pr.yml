@@ -236,7 +236,7 @@ jobs:
       - name: Malicious content (shared checks)
         id: malicious
         if: ${{ !cancelled() && steps.scope.outcome == 'success' }}
-        uses: astuto-ai/pr-checks/actions/malicious-content-scan@ea8f9d2f7db1b4fd612c0f406855fd2a769d5797
+        uses: $/actions/malicious-content-scan   # this repo, at the commit that is running
         with:
           scope: pr
           base-sha: ${{ github.event.pull_request.base.sha }}
