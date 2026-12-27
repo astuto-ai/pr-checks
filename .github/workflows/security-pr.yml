@@ -1,0 +1,331 @@
+# PR security scan. It reads only the pull request's own changes, uses no secrets, and
+# reports the rule, path and line of a finding, never the matched text.
+name: Security Scan (PR, shared)
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-checks-security-${{ github.repository }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  scan:
+    name: Security Scan (PR, shared)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    env:
+      GITLEAKS_VERSION: "8.21.2"
+      GITLEAKS_SHA256: "5bc41815076e6ed6ef8fbecc9d9b75bcae31f39029ceb55da08086315316e3ba"
+      TRUFFLEHOG_VERSION: "3.95.3"
+      TRUFFLEHOG_SHA256: "5d836eae522540a32ca0f1a1e00efd4c3153a52462466a4b4008fac1e6c1a548"
+      OSV_VERSION: "1.9.2"
+      OSV_SHA256: "d6af4b67fa5de658598bd2d445efb99e90d1734b3146962418719c4350ecb74b"
+      SEMGREP_VERSION: "1.164.0"
+      BANDIT_VERSION: "1.9.4"
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      SCAN_OWNED_PATHS: >-
+        changed_files.txt scan-results malware-scan.log blobs all-objects.tsv candidates.tsv
+        yara-worktree.ndjson yara-worktree.err yara-history.ndjson yara-history.err
+    steps:
+      - name: Not on drafts
+        env:
+          DRAFT: ${{ github.event.pull_request.draft }}
+        run: |
+          if [ "$DRAFT" != "false" ]; then
+            echo "::error::Draft PR: not scanned. After marking it ready, push a commit or close and reopen it to run the scan."
+            exit 1
+          fi
+
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4.3.1
+        with:
+          fetch-depth: 0          # the merge base and the PR's commits
+          persist-credentials: false
+
+      - name: Changed scope
+        id: scope
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/out"; mkdir -p "$OUT"; echo "OUT=$OUT" >> "$GITHUB_ENV"
+          [ "$(git rev-parse -q --verify 'HEAD^2')" = "$HEAD_SHA" ] \
+            || { echo "::error::the checkout is not the pull request's merge commit"; exit 1; }
+          MB=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
+          echo "MB=$MB" >> "$GITHUB_ENV"
+          git -c core.quotePath=false diff -z --name-only --no-renames 'HEAD^1' HEAD > "$OUT/changed.z"
+          python3 - "$OUT" <<'PY'
+          import os, sys
+          out = sys.argv[1]
+          names = [n for n in open(os.path.join(out, "changed.z"), "rb").read().split(b"\0") if n]
+          for n in names:
+              s = n.decode("utf-8", "surrogateescape")
+              if s.splitlines() != [s]:
+                  print("::error::a changed path contains a line break and cannot be scanned")
+                  sys.exit(1)
+          root = os.path.realpath(b".")
+          keep = [n for n in names if os.path.isfile(n)
+                  and os.path.realpath(n) == os.path.join(root, os.path.normpath(n))]
+          for name, paths in (("all-changed.txt", names), ("changed.txt", keep)):
+              with open(os.path.join(out, name), "wb") as f:
+                  f.write(b"".join(n + b"\n" for n in paths))
+          import json, re, subprocess
+          hunk = re.compile(rb"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+          other_breaks = re.compile(rb"\r(?!\n)|\xe2\x80[\xa8\xa9]")
+          lines = {}
+          for n in keep:
+              try:
+                  key = n.decode("utf-8")
+              except UnicodeDecodeError:
+                  continue
+              with open(n, "rb") as fh:
+                  if other_breaks.search(fh.read()):
+                      continue
+              diff = subprocess.run(["git", "diff", "-U0", "--text", "--no-color", "--no-ext-diff", "--no-textconv",
+                                     "HEAD^1", "HEAD", "--", b":(literal)" + n],
+                                    check=True, capture_output=True).stdout
+              got = []
+              for l in diff.split(b"\n"):
+                  m = hunk.match(l)
+                  if m:
+                      start = int(m.group(1))
+                      count = 1 if m.group(2) is None else int(m.group(2))
+                      got.extend(range(start, start + count) if count else (start, start + 1))
+              lines[key] = got
+          json.dump(lines, open(os.path.join(out, "changed-lines.json"), "w"))
+          PY
+          grep -E '\.py$' "$OUT/changed.txt" > "$OUT/changed-py.txt" || true
+          grep -E '(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|poetry\.lock|Pipfile\.lock|requirements[^/]*\.txt|go\.mod|Cargo\.lock|Gemfile\.lock|composer\.lock)$' \
+            "$OUT/changed.txt" > "$OUT/changed-lock.txt" || true
+          echo "merge base $MB; $(wc -l < "$OUT/changed.txt") changed file(s), $(wc -l < "$OUT/changed-py.txt") Python, $(wc -l < "$OUT/changed-lock.txt") lockfile(s)"
+
+      - name: Install scanners
+        id: install
+        run: |
+          set -euo pipefail
+          BIN="$RUNNER_TEMP/bin"; mkdir -p "$BIN"; echo "$BIN" >> "$GITHUB_PATH"
+          get() {  # url sha256 file
+            curl -sSfL --retry 3 -o "$RUNNER_TEMP/$3" "$1"
+            echo "$2  $RUNNER_TEMP/$3" | sha256sum -c -
+          }
+          GH=https://github.com
+          get "$GH/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" "$GITLEAKS_SHA256" gitleaks.tgz
+          tar -xzf "$RUNNER_TEMP/gitleaks.tgz" -C "$BIN" gitleaks
+          get "$GH/trufflesecurity/trufflehog/releases/download/v${TRUFFLEHOG_VERSION}/trufflehog_${TRUFFLEHOG_VERSION}_linux_amd64.tar.gz" "$TRUFFLEHOG_SHA256" trufflehog.tgz
+          tar -xzf "$RUNNER_TEMP/trufflehog.tgz" -C "$BIN" trufflehog
+          get "$GH/google/osv-scanner/releases/download/v${OSV_VERSION}/osv-scanner_linux_amd64" "$OSV_SHA256" osv-scanner
+          install -m 755 "$RUNNER_TEMP/osv-scanner" "$BIN/osv-scanner"
+          python3 -m pip install --quiet "semgrep==${SEMGREP_VERSION}" "bandit[toml]==${BANDIT_VERSION}"
+
+      - name: Gitleaks, the PR's commits (redacted)
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          gitleaks detect --source . --log-opts="${MB}..${HEAD_SHA}" --redact --ignore-gitleaks-allow --report-format json \
+            --report-path "$OUT/gitleaks.json" --exit-code 0 2> "$OUT/gitleaks.err" \
+            || { rm -f "$OUT/gitleaks.json"; echo "::error::gitleaks failed"; exit 1; }
+
+      - name: TruffleHog, verified, changed files
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          TREE="$RUNNER_TEMP/pr-tree"; mkdir -p "$TREE"
+          while IFS= read -r f; do mkdir -p "$TREE/$(dirname -- "$f")"; cp -- "$f" "$TREE/$f"; done < "$OUT/changed.txt"
+          trufflehog filesystem "$TREE" --only-verified --json --no-update \
+            > "$RUNNER_TEMP/trufflehog.raw" 2> "$OUT/trufflehog.err" \
+            || { echo "::error::trufflehog failed"; exit 1; }
+          python3 - "$RUNNER_TEMP/trufflehog.raw" "$OUT/trufflehog.json" "$TREE/" <<'PY'
+          import json, sys
+          out = []
+          for line in open(sys.argv[1]):
+              try:
+                  r = json.loads(line)
+              except ValueError:
+                  continue
+              fs = ((r.get("SourceMetadata") or {}).get("Data") or {}).get("Filesystem") or {}
+              out.append({"detector": r.get("DetectorName"),
+                          "path": (fs.get("file") or "").replace(sys.argv[3], "", 1),
+                          "line": fs.get("line")})
+          json.dump(out, open(sys.argv[2], "w"))
+          PY
+          rm -rf "$RUNNER_TEMP/trufflehog.raw" "$TREE"
+
+      - name: Semgrep, changed files
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          set -uo pipefail
+          mapfile -t FILES < "$OUT/changed.txt"
+          if [ "${#FILES[@]}" -eq 0 ]; then echo '[]' > "$OUT/semgrep.json"; exit 0; fi
+          rc=0
+          semgrep scan --metrics=off --disable-nosem --json --output="$RUNNER_TEMP/semgrep.json" \
+            --config=p/python --config=p/javascript --config=p/typescript --config=p/golang \
+            --config=p/owasp-top-ten --config=p/jwt --config=p/docker \
+            --config=p/sql-injection --config=p/kubernetes \
+            -- "${FILES[@]}" 2> "$OUT/semgrep.err" || rc=$?
+          [ "$rc" -le 1 ] || { echo "::error::semgrep exit $rc"; exit 1; }
+          python3 - "$RUNNER_TEMP/semgrep.json" "$OUT/semgrep.json" <<'PY'
+          import json, sys
+          d = json.load(open(sys.argv[1]))
+          json.dump([{"rule": r.get("check_id"), "path": r.get("path"),
+                      "line": (r.get("start") or {}).get("line"),
+                      "end": (r.get("end") or {}).get("line"),
+                      "severity": (r.get("extra") or {}).get("severity")}
+                     for r in d.get("results") or []], open(sys.argv[2], "w"))
+          PY
+
+      - name: Bandit, changed Python files
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          set -uo pipefail
+          mapfile -t FILES < "$OUT/changed-py.txt"
+          if [ "${#FILES[@]}" -eq 0 ]; then echo '[]' > "$OUT/bandit.json"; exit 0; fi
+          bandit -l --ignore-nosec --format json --output "$RUNNER_TEMP/bandit.json" --exit-zero \
+            -- "${FILES[@]}" 2> "$OUT/bandit.err" \
+            || { echo "::error::bandit failed"; exit 1; }
+          python3 - "$RUNNER_TEMP/bandit.json" "$OUT/bandit.json" <<'PY'
+          import json, sys
+          d = json.load(open(sys.argv[1]))
+          json.dump([{"rule": r.get("test_id"), "path": r.get("filename"),
+                      "line": r.get("line_number"), "lines": r.get("line_range"),
+                      "severity": r.get("issue_severity")}
+                     for r in d.get("results") or []], open(sys.argv[2], "w"))
+          PY
+
+      - name: OSV-Scanner, changed lockfiles
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        continue-on-error: true   # report-only: the gate shows a crash without blocking
+        run: |
+          set -uo pipefail
+          mapfile -t LOCKS < "$OUT/changed-lock.txt"
+          if [ "${#LOCKS[@]}" -eq 0 ]; then echo '[]' > "$OUT/osv.json"; exit 0; fi
+          ARGS=()
+          for l in "${LOCKS[@]}"; do
+            case "$(basename -- "$l")" in
+              requirements.txt) ARGS+=(--lockfile="$l") ;;
+              requirements*.txt) ARGS+=(--lockfile="requirements.txt:$l") ;;
+              *) ARGS+=(--lockfile="$l") ;;
+            esac
+          done
+          rc=0
+          osv-scanner --format json --output "$RUNNER_TEMP/osv.json" "${ARGS[@]}" 2> "$OUT/osv.err" || rc=$?
+          case "$rc" in 0|1) ;; 128) echo '[]' > "$OUT/osv.json"; exit 0;; *) echo "::error::osv-scanner exit $rc"; exit 1;; esac
+          python3 - "$RUNNER_TEMP/osv.json" "$OUT/osv.json" <<'PY'
+          import json, sys
+          import os
+          d = json.load(open(sys.argv[1]))
+          ws = os.environ["GITHUB_WORKSPACE"].rstrip("/") + "/"
+          out = []
+          for res in d.get("results") or []:
+              path = (res.get("source") or {}).get("path") or ""
+              path = path[len(ws):] if path.startswith(ws) else path   # repository-relative
+              for p in res.get("packages") or []:
+                  for v in p.get("vulnerabilities") or []:
+                      out.append({"rule": v.get("id"), "path": path,
+                                  "package": (p.get("package") or {}).get("name")})
+          json.dump(out, open(sys.argv[2], "w"))
+          PY
+
+      - name: Hand the changed files to the malicious-content checks
+        if: ${{ !cancelled() && steps.scope.outcome == 'success' }}
+        run: |
+          read -ra owned <<< "$SCAN_OWNED_PATHS"
+          rm -rf -- "${owned[@]}"
+          cp "$OUT/changed.txt" changed_files.txt
+
+      - name: Malicious content (shared checks)
+        id: malicious
+        if: ${{ !cancelled() && steps.scope.outcome == 'success' }}
+        uses: astuto-ai/pr-checks/actions/malicious-content-scan@ea8f9d2f7db1b4fd612c0f406855fd2a769d5797
+        with:
+          scope: pr
+          base-sha: ${{ github.event.pull_request.base.sha }}
+          head-sha: ${{ github.event.pull_request.head.sha }}
+          changed-files: reuse    # its own diff quotes non-ASCII names and would skip them
+          enforce: "false"
+
+      - name: Keep only check, path and line from the malicious-content results
+        if: ${{ !cancelled() && steps.malicious.outcome == 'success' }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          try:
+              d = json.load(open("scan-results/malicious-content-summary.json"))
+          except (OSError, ValueError):
+              raise SystemExit(0)   # absent: the gate reports "did not run"
+          keep = [{k: f.get(k) for k in ("check", "path", "line") if k in f} for f in d.get("findings") or []]
+          json.dump(keep, open(os.path.join(os.environ["OUT"], "malicious.json"), "w"))
+          PY
+
+      - name: Summary and gate
+        if: ${{ !cancelled() && steps.scope.outcome == 'success' }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          out = os.environ["OUT"]
+          def load(name):
+              try:
+                  return json.load(open(os.path.join(out, name)))
+              except (OSError, ValueError):
+                  return None   # no report: the scanner did not run
+          gl = load("gitleaks.json")
+          gl = None if gl is None else [{"rule": f.get("RuleID"), "path": f.get("File"),
+                                         "line": f.get("StartLine")} for f in gl]
+          CONFIGS = {".gitleaks.toml", ".gitleaksignore", ".semgrepignore", ".semgrep.yml",
+                     ".semgrep.yaml", ".bandit", ".trufflehogignore", "osv-scanner.toml"}
+          try:
+              changed = open(os.path.join(out, "all-changed.txt"), encoding="utf-8", errors="replace").read().splitlines()
+          except OSError:
+              changed = None   # the scope step failed: blocks as "did not run"
+          cfg = None if changed is None else [
+              {"rule": "scanner config edited", "path": p} for p in changed
+              if os.path.basename(p) in CONFIGS or p.startswith(".semgrep/")] + [
+              {"rule": "path reserved for the scan", "path": p} for p in changed
+              if p.split("/")[0] in os.environ["SCAN_OWNED_PATHS"].split()]
+          cl = load("changed-lines.json")
+          cl = None if cl is None else {p: set(v) for p, v in cl.items()}
+          def touched(f):
+              path = os.path.normpath(f.get("path") or "")
+              start = f.get("line")
+              if cl is None or path not in cl or not start:
+                  return True
+              span = f.get("lines") or range(start, (f.get("end") or start) + 1)
+              return any(n in cl[path] for n in span)
+          tools = [
+              ("Scanner configuration", cfg, lambda f: True, True),
+              ("Gitleaks, PR commits", gl, lambda f: True, True),
+              ("TruffleHog, verified", load("trufflehog.json"), lambda f: True, True),
+              ("Malicious content", load("malicious.json"), lambda f: True, True),
+              ("Semgrep", load("semgrep.json"), lambda f: f.get("severity") == "ERROR" and touched(f), True),
+              ("Bandit", load("bandit.json"), lambda f: f.get("severity") == "HIGH" and touched(f), True),
+              ("OSV-Scanner, changed lockfiles", load("osv.json"), lambda f: False, False),
+          ]
+          lines = ["## Security scan (PR), %s #%s\n" % (os.environ["GITHUB_REPOSITORY"],
+                   os.environ.get("PR_NUMBER", "")),
+                   "| Tool | Findings | Blocking |", "|---|---|---|"]
+          failed, details = [], []
+          for title, found, blocks, must_run in tools:
+              if found is None:
+                  lines.append("| %s | did not run | %s |" % (title, "yes" if must_run else "no"))
+                  if must_run:
+                      failed.append(title + " did not run")
+                  continue
+              b = [f for f in found if blocks(f)]
+              lines.append("| %s | %d | %d |" % (title, len(found), len(b)))
+              if b:
+                  failed.append("%s: %d blocking" % (title, len(b)))
+              for f in sorted(found, key=lambda f: not blocks(f))[:50]:
+                  details.append("| %s | %s | %s | %s | %s |" % (title, f.get("rule") or f.get("detector") or f.get("check"),
+                                 f.get("path"), f.get("line", ""), "yes" if blocks(f) else "no"))
+          if details:
+              lines += ["\n| Tool | Rule | Path | Line | Blocking |", "|---|---|---|---|---|"] + details
+          text = "\n".join(lines) + "\n"
+          print(text)
+          open(os.environ["GITHUB_STEP_SUMMARY"], "a").write(text)
+          if failed:
+              print("::error::" + "; ".join(failed))
+              raise SystemExit(1)
+          PY
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+
