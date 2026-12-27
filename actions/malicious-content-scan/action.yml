@@ -33,7 +33,9 @@ runs:
           git -c core.quotePath=false diff --name-only --diff-filter=ACMR "$MB" "$HEAD_SHA" > changed_files.txt
         fi
         # A report the PR shipped must not pass for this run's.
-        rm -rf scan-results; mkdir scan-results
+        # Other scanners keep their reports in scan-results, so only this scan's are cleared.
+        rm -rf scan-results/malware-results scan-results/malicious-content-summary.json
+        mkdir -p scan-results
         PR_BASE_SHA="$MB" PR_HEAD_SHA="$HEAD_SHA" python3 "$GITHUB_ACTION_PATH/scripts/malware_scan.py"
         cp scan-results/malware-results/malware.json scan-results/malicious-content-summary.json
         N=$(python3 -c 'import json; print(len(json.load(open("scan-results/malicious-content-summary.json"))["findings"]))')
